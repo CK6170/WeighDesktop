@@ -22,6 +22,10 @@ public partial class MainWindow : Window
     private bool _updatingSimulatorTextBox;
     private bool _collectingDeviceInfo;
     private readonly System.Text.StringBuilder _deviceInfoBuffer = new();
+    private int _selectedChannel = 1;
+    private string _connectedTarget = "";
+    private string _calibrationStreamMode = "off";
+    private CalibrationWindow? _calibrationWindow;
 
     public MainWindow()
     {
@@ -79,7 +83,12 @@ public partial class MainWindow : Window
             _commandManager.RawCountsReceived += CommandManager_RawCountsReceived;
             _commandManager.OutputReceived += CommandManager_OutputReceived;
 
-            LogToConsole("Application started. Click Connect to begin.", "info");
+            LogToConsole("Application started. Connecting automatically...", "info");
+            Dispatcher.InvokeAsync(async () =>
+            {
+                await Task.Delay(250);
+                ConnectButton_Click(ConnectButton, new RoutedEventArgs());
+            });
         }
         catch (Exception ex)
         {
@@ -121,7 +130,8 @@ public partial class MainWindow : Window
             {
                 _isSimulator = _deviceManager.CurrentConnection is SimulatorDeviceConnection;
                 var target = _isSimulator ? "SIM" : _deviceManager.ConnectedTarget;
-                StatusLabel.Text = $"Connected ✓  {target}";
+                _connectedTarget = target;
+                StatusLabel.Text = $"Connected ✓  {target}  CH{_selectedChannel}";
                 Title = $"Weigh Desktop - {target}";
                 SimulatorWeightPanel.Visibility = _isSimulator ? Visibility.Visible : Visibility.Collapsed;
                 if (_isSimulator)
@@ -131,9 +141,10 @@ public partial class MainWindow : Window
                 }
                 LogToConsole(_isSimulator ? "Connected to SIMULATOR" : $"Connected to device on {_deviceManager.ConnectedTarget}", "success");
 
-                StreamOff.IsChecked = true;
-                UpdateStreamDisplay("off");
-                await _commandManager!.SetStreamModeAsync("off", CancellationToken.None);
+                StreamBoth.IsChecked = true;
+                UpdateStreamDisplay("both");
+                await Task.Delay(500, _connectionCts.Token);
+                await _commandManager!.SetStreamModeAsync("both", CancellationToken.None);
                 await Task.Delay(500, _connectionCts.Token);
                 await RequestDeviceInfoAsync();
             }
@@ -161,6 +172,7 @@ public partial class MainWindow : Window
             _connectionCts?.Cancel();
             _deviceManager.CurrentConnection?.Dispose();
             StatusLabel.Text = "Disconnected";
+            _connectedTarget = "";
             LogToConsole("Disconnected", "info");
             Title = "Weigh Desktop - Scale Controller";
             _simulatorLoadCts?.Cancel();
@@ -189,6 +201,9 @@ public partial class MainWindow : Window
 
     private void CommandManager_WeightReceived(object? sender, WeightReading reading)
     {
+        if (reading.Channel != _selectedChannel)
+            return;
+
         if (_streamMode != "w" && _streamMode != "both")
             return;
 
@@ -232,6 +247,11 @@ public partial class MainWindow : Window
 
     private void CommandManager_OutputReceived(object? sender, string output)
     {
+        if (TryGetChannelInfo(output, out int channel))
+        {
+            Dispatcher.Invoke(() => SetSelectedChannel(channel, false));
+        }
+
         if (_collectingDeviceInfo)
         {
             string trimmed = output.Trim();
@@ -306,6 +326,9 @@ public partial class MainWindow : Window
 
     private void CommandManager_RawCountsReceived(object? sender, RawCountsReading reading)
     {
+        if (reading.Channel != _selectedChannel)
+            return;
+
         if (_streamMode != "b" && _streamMode != "both")
             return;
 
@@ -323,6 +346,9 @@ public partial class MainWindow : Window
     private async void SimulatorWeightSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         int grams = (int)Math.Round(e.NewValue);
+        if (_calibrationWindow != null)
+            _calibrationWindow.SetLoad(grams);
+
         if (!_updatingSimulatorTextBox)
         {
             _updatingSimulatorTextBox = true;
@@ -404,6 +430,90 @@ public partial class MainWindow : Window
 
         Canvas.SetLeft(SimulatorMinLabel, 0);
         Canvas.SetRight(SimulatorLimitLabel, 0);
+    }
+
+    private bool TryGetChannelInfo(string output, out int channel)
+    {
+        channel = 0;
+        string trimmed = output.Trim();
+
+        int equalsIndex = trimmed.IndexOf("ch=", StringComparison.OrdinalIgnoreCase);
+        if (equalsIndex >= 0)
+        {
+            int digitsIndex = equalsIndex + 3;
+            if (digitsIndex < trimmed.Length &&
+                (trimmed[digitsIndex] == '1' || trimmed[digitsIndex] == '2'))
+            {
+                channel = trimmed[digitsIndex] - '0';
+                return true;
+            }
+        }
+
+        if (trimmed.Contains(" ch1", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("ch1", StringComparison.OrdinalIgnoreCase))
+        {
+            channel = 1;
+            return true;
+        }
+
+        if (trimmed.Contains(" ch2", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("ch2", StringComparison.OrdinalIgnoreCase))
+        {
+            channel = 2;
+            return true;
+        }
+
+        return false;
+    }
+
+    private void SetSelectedChannel(int channel, bool sendCommand)
+    {
+        if (channel is not (1 or 2) || _selectedChannel == channel && !sendCommand)
+            return;
+
+        _selectedChannel = channel;
+        Dispatcher.Invoke(() =>
+        {
+            Channel1.IsChecked = channel == 1;
+            Channel2.IsChecked = channel == 2;
+            WeightLabel.Text = "------";
+            RawCountsLabel.Text = "------------";
+            TareLabel.Text = "---";
+            PresetTareLabel.Text = "---";
+
+            if (!string.IsNullOrEmpty(_connectedTarget))
+                StatusLabel.Text = $"Connected ✓  {_connectedTarget}  CH{channel}";
+        });
+
+        if (sendCommand)
+        {
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await _commandManager!.SendCommandAsync("unlock", CancellationToken.None);
+                    await Task.Delay(100);
+                    await _commandManager.SendCommandAsync($"ch {channel}", CancellationToken.None);
+                    await Task.Delay(100);
+                    await _commandManager.SendCommandAsync("lock", CancellationToken.None);
+                    LogToConsole($"Channel switched to {channel} and locked", "success");
+                }
+                catch (Exception ex)
+                {
+                    LogToConsole($"Channel switch error: {ex.Message}", "error");
+                }
+            });
+        }
+    }
+
+    private void Channel_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _deviceManager?.IsConnected != true)
+            return;
+
+        int channel = Channel1.IsChecked == true ? 1 : 2;
+        if (channel != _selectedChannel)
+            SetSelectedChannel(channel, true);
     }
 
     private void UpdateStreamDisplay(string mode)
@@ -504,6 +614,89 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             LogToConsole($"Preset tare error: {ex.Message}", "error");
+        }
+    }
+
+    private void About_Click(object sender, RoutedEventArgs e)
+    {
+        var about = new AboutWindow
+        {
+            Owner = this
+        };
+        about.ShowDialog();
+    }
+
+    private void Calibration_Click(object sender, RoutedEventArgs e)
+    {
+        if (_deviceManager?.IsConnected != true)
+        {
+            MessageBox.Show("Not connected", "Warning");
+            return;
+        }
+
+        if (_calibrationWindow != null)
+        {
+            _calibrationWindow.Activate();
+            return;
+        }
+
+        _calibrationStreamMode = _streamMode;
+        StreamOff.IsChecked = true;
+        UpdateStreamDisplay("off");
+        _streamMode = "off";
+        _ = _commandManager!.SetStreamModeAsync("off", CancellationToken.None);
+
+        if (_isSimulator)
+        {
+            SimulatorWeightSlider.Value = 0;
+            SimulatorLoadTextBox.Text = "0";
+        }
+
+        _calibrationWindow = new CalibrationWindow(_commandManager!)
+        {
+            Owner = this
+        };
+        _calibrationWindow.LoadChanged += SynchronizeCalibrationLoadFromWindow;
+        _calibrationWindow.Closed += CalibrationWindow_Closed;
+        _calibrationWindow.Show();
+    }
+
+    private void SynchronizeCalibrationLoadFromWindow(int grams)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            SimulatorWeightSlider.Value = grams;
+            SimulatorLoadTextBox.Text = grams.ToString();
+        });
+    }
+
+    private async void CalibrationWindow_Closed(object? sender, EventArgs e)
+    {
+        if (sender is CalibrationWindow window)
+        {
+            window.Closed -= CalibrationWindow_Closed;
+            window.LoadChanged -= SynchronizeCalibrationLoadFromWindow;
+        }
+        _calibrationWindow = null;
+
+        if (_deviceManager?.IsConnected == true)
+        {
+            string mode = _calibrationStreamMode;
+            StreamWeight.IsChecked = mode == "w";
+            StreamRaw.IsChecked = mode == "b";
+            StreamBoth.IsChecked = mode == "both";
+            StreamOff.IsChecked = mode == "off";
+            _streamMode = mode;
+            UpdateStreamDisplay(mode);
+
+            try
+            {
+                await _commandManager!.SetStreamModeAsync(mode, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                LogToConsole($"Stream restore error: {ex.Message}", "error");
+            }
         }
     }
 
