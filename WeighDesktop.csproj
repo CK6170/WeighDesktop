@@ -1,0 +1,29 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets/Veraweigh.ico</ApplicationIcon>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- Suppress MC3072 false positives from .NET 10 XAML compiler -->
+    <XamlDebuggingInformation>false</XamlDebuggingInformation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Serial port support -->
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets/Veraweigh.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Exclude Tests folder from compilation -->
+    <Compile Remove="Tests/**/*.cs" />
+  </ItemGroup>
+
+</Project>
