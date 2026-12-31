@@ -14,6 +14,8 @@ public class DeviceManager
     private readonly string _simulatorPath;
     private IDeviceConnection? _connection;
     private bool _disposed = false;
+    private CancellationTokenSource? _reconnectCts;
+    private Task? _reconnectTask;
 
     public event EventHandler<ConnectionStateChangedEventArgs>? StateChanged;
     public event EventHandler<DataReceivedEventArgs>? DataReceived;
@@ -35,14 +37,15 @@ public class DeviceManager
     {
         try
         {
-            // Setup listeners
-            var identityReceived = new TaskCompletionSource<bool>();
-            var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+            var identityReceived = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var parser = new ProtocolParser();
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
             EventHandler<DataReceivedEventArgs> handler = (s, e) =>
             {
-                foreach (var line in e.Data.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                foreach (string line in parser.ProcessData(e.Data))
                 {
                     if (ResponseParser.TryParseIdentity(line.Trim(), out _, out int protocol))
                         identityReceived.TrySetResult(protocol == 1);
@@ -53,17 +56,31 @@ public class DeviceManager
             try
             {
                 await conn.SendCommandAsync("id", linkedCts.Token).ConfigureAwait(false);
-                bool result = await identityReceived.Task.ConfigureAwait(false);
+                bool result = await identityReceived.Task.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                 return result;
             }
             finally
             {
                 conn.DataReceived -= handler;
-                timeoutCts.Dispose();
-                linkedCts.Dispose();
             }
         }
-        catch
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
         {
             return false;
         }
@@ -116,6 +133,16 @@ public class DeviceManager
 
     public async Task DisconnectAsync(CancellationToken ct)
     {
+        _reconnectCts?.Cancel();
+        if (_reconnectTask != null)
+        {
+            try
+            {
+                await _reconnectTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+        }
+
         if (_connection != null)
         {
             await _connection.DisconnectAsync(ct).ConfigureAwait(false);
@@ -124,11 +151,82 @@ public class DeviceManager
         }
     }
 
-    private void AttachConnection(IDeviceConnection conn)
+    public void AttachConnection(IDeviceConnection conn)
     {
         _connection = conn;
-        conn.StateChanged += (s, e) => StateChanged?.Invoke(this, e);
+        conn.StateChanged += (s, e) =>
+        {
+            StateChanged?.Invoke(this, e);
+            if (e.NewState == ConnectionState.Error && conn.AllowlistId != null)
+                ScheduleReconnect(conn.AllowlistId);
+        };
         conn.DataReceived += (s, e) => DataReceived?.Invoke(this, e);
+    }
+
+    private void ScheduleReconnect(string portName)
+    {
+        if (_disposed)
+            return;
+
+        _reconnectCts?.Cancel();
+        _reconnectCts?.Dispose();
+        _reconnectCts = new CancellationTokenSource();
+        _reconnectTask = ReconnectAsync(portName, _reconnectCts.Token);
+    }
+
+    private async Task ReconnectAsync(string portName, CancellationToken ct)
+    {
+        int delaySeconds = 1;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct).ConfigureAwait(false);
+
+                if (!GetAvailableComPorts().Contains(portName, StringComparer.OrdinalIgnoreCase))
+                    continue;
+
+                var conn = new SerialDeviceConnection(portName);
+                await conn.ConnectAsync(ct).ConfigureAwait(false);
+                bool valid = await ProbeDeviceAsync(conn, ct).ConfigureAwait(false);
+                if (!valid)
+                {
+                    await conn.DisconnectAsync(ct).ConfigureAwait(false);
+                    conn.Dispose();
+                    continue;
+                }
+
+                _connection?.Dispose();
+                ConnectedTarget = portName;
+                AttachConnection(conn);
+                delaySeconds = 1;
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (IOException)
+            {
+                // Retry with the next growing delay.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Retry with the next growing delay.
+            }
+            catch (TimeoutException)
+            {
+                // Retry with the next growing delay.
+            }
+            catch (InvalidOperationException)
+            {
+                // Retry with the next growing delay.
+            }
+            finally
+            {
+                delaySeconds = Math.Min(delaySeconds * 2, 30);
+            }
+        }
     }
 
     public void Dispose()
@@ -136,6 +234,7 @@ public class DeviceManager
         if (_disposed)
             return;
 
+        _reconnectCts?.Cancel();
         _connection?.Dispose();
         _disposed = true;
     }

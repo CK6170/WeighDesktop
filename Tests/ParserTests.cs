@@ -1,5 +1,7 @@
 using Xunit;
 using WeighDesktop.Services;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace WeighDesktop.Tests;
 
@@ -145,10 +147,44 @@ public class ResponseParserTests
         Assert.True(result);
         Assert.Equal(-50, reading.NetGrams);
     }
+
+    [Fact]
+    public void TryParseWeight_UnknownLine_ReturnsFalse()
+    {
+        Assert.False(ResponseParser.TryParseWeight("ch1 net=100 something", out _));
+        Assert.False(ResponseParser.TryParseWeight("ch3 net=100 g tare=0 g stable", out _));
+        Assert.False(ResponseParser.TryParseWeight("ch1 mystery status", out _));
+    }
+
+    [Fact]
+    public void TryParseRawStream_ValidSequence_Parses()
+    {
+        Assert.True(ResponseParser.TryParseRawStream("123,-456", out ulong sequence, out int counts));
+        Assert.Equal((ulong)123, sequence);
+        Assert.Equal(-456, counts);
+    }
+
+    [Fact]
+    public void TryParseRawStream_MalformedLine_ReturnsFalse()
+    {
+        Assert.False(ResponseParser.TryParseRawStream("123", out _, out _));
+        Assert.False(ResponseParser.TryParseRawStream("123,12 trailing", out _, out _));
+    }
 }
 
 public class ProtocolParserTests
 {
+    [Fact]
+    public void ProcessData_CrOnlyLine_ReturnsLine()
+    {
+        var parser = new ProtocolParser();
+
+        var lines = parser.ProcessData("id weigh_test protocol=1\r");
+
+        Assert.Single(lines);
+        Assert.Equal("id weigh_test protocol=1", lines[0]);
+    }
+
     [Fact]
     public void ProcessData_SingleCompleteLine_ReturnsLine()
     {
@@ -196,6 +232,16 @@ public class ProtocolParserTests
     }
 
     [Fact]
+    public void ProcessData_SimulatorPromptWithCrLf_ReturnsPromptMarker()
+    {
+        var parser = new ProtocolParser();
+        var lines = parser.ProcessData("> \r\n");
+
+        Assert.Single(lines);
+        Assert.Equal("<PROMPT>", lines[0]);
+    }
+
+    [Fact]
     public void ProcessData_StreamingMultipleLines_HandlesCRLFCorrectly()
     {
         var parser = new ProtocolParser();
@@ -229,5 +275,155 @@ public class ProtocolParserTests
         string? remaining = parser.FlushBuffer();
 
         Assert.Null(remaining);
+    }
+}
+
+public class DeviceManagerProbeTests
+{
+    [Fact]
+    public async Task ProbeDeviceAsync_FragmentedIdentity_ReturnsTrue()
+    {
+        var connection = new FakeDeviceConnection();
+        var manager = new DeviceManager(@"D:\Work\STM32\weigh_test1");
+
+        Task<bool> probe = manager.ProbeDeviceAsync(connection, CancellationToken.None);
+        await connection.SentCommand;
+        connection.Receive("id weigh_test ");
+        connection.Receive("protocol=1\r\n");
+
+        Assert.True(await probe);
+        Assert.Equal("id", connection.LastCommand);
+    }
+
+    [Fact]
+    public async Task ProbeDeviceAsync_NoIdentityReply_ReturnsFalseBeforeHanging()
+    {
+        var connection = new FakeDeviceConnection();
+        var manager = new DeviceManager(@"D:\Work\STM32\weigh_test1");
+
+        bool result = await manager.ProbeDeviceAsync(connection, CancellationToken.None);
+
+        Assert.False(result);
+    }
+
+    private sealed class FakeDeviceConnection : IDeviceConnection
+    {
+        private readonly TaskCompletionSource _sentCommand =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public event EventHandler<DataReceivedEventArgs>? DataReceived;
+        public event EventHandler<ConnectionStateChangedEventArgs>? StateChanged;
+
+        public ConnectionState State => ConnectionState.Connected;
+        public string Description => "Fake";
+        public string? AllowlistId => "Fake";
+        public Task SentCommand => _sentCommand.Task;
+        public string? LastCommand { get; private set; }
+
+        public Task ConnectAsync(CancellationToken ct) => Task.CompletedTask;
+
+        public Task DisconnectAsync(CancellationToken ct) => Task.CompletedTask;
+
+        public Task SendCommandAsync(string command, CancellationToken ct)
+        {
+            LastCommand = command;
+            _sentCommand.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public void Receive(string data)
+        {
+            DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = data });
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    public class CommandManagerTests
+    {
+        [Fact]
+        public async Task SendCommandAsync_MatchingReply_ReturnsSuccess()
+        {
+            var connection = new FakeCommandConnection();
+            var manager = new DeviceManager(@"D:\Work\STM32\weigh_test1");
+            manager.AttachConnection(connection);
+            var commands = new CommandManager(manager);
+
+            Task<CommandResult> send = commands.SendCommandAsync("z");
+            await connection.SentCommand;
+            connection.Receive("ok z ch1\r\n");
+
+            CommandResult result = await send;
+            Assert.True(result.Success);
+            Assert.False(result.IsUnknown);
+            Assert.Equal("ok z ch1", result.Response);
+        }
+
+        [Fact]
+        public async Task SendCommandAsync_NoReply_ReturnsUnknownAfterTimeout()
+        {
+            var connection = new FakeCommandConnection();
+            var manager = new DeviceManager(@"D:\Work\STM32\weigh_test1");
+            manager.AttachConnection(connection);
+            var commands = new CommandManager(manager);
+
+            CommandResult result = await commands.SendCommandAsync("w");
+
+            Assert.False(result.Success);
+            Assert.True(result.IsUnknown);
+            Assert.Contains("timed out", result.Response, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task SendCommandAsync_ErrorReply_ReturnsError()
+        {
+            var connection = new FakeCommandConnection();
+            var manager = new DeviceManager(@"D:\Work\STM32\weigh_test1");
+            manager.AttachConnection(connection);
+            var commands = new CommandManager(manager);
+
+            Task<CommandResult> send = commands.SendCommandAsync("t");
+            await connection.SentCommand;
+            connection.Receive("err t ch1\r\n");
+
+            CommandResult result = await send;
+            Assert.False(result.Success);
+            Assert.False(result.IsUnknown);
+            Assert.Equal("err t ch1", result.Response);
+        }
+
+        private sealed class FakeCommandConnection : IDeviceConnection
+        {
+            private readonly TaskCompletionSource _sentCommand =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public event EventHandler<DataReceivedEventArgs>? DataReceived;
+            public event EventHandler<ConnectionStateChangedEventArgs>? StateChanged;
+
+            public ConnectionState State => ConnectionState.Connected;
+            public string Description => "Fake";
+            public string? AllowlistId => "Fake";
+            public Task SentCommand => _sentCommand.Task;
+
+            public Task ConnectAsync(CancellationToken ct) => Task.CompletedTask;
+            public Task DisconnectAsync(CancellationToken ct) => Task.CompletedTask;
+
+            public Task SendCommandAsync(string command, CancellationToken ct)
+            {
+                _sentCommand.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            public void Receive(string data)
+            {
+                DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = data });
+            }
+
+            public void Dispose()
+            {
+            }
+        }
     }
 }

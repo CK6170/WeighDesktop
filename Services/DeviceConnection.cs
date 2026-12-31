@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 
 namespace WeighDesktop.Services;
 
@@ -66,37 +68,43 @@ public class ProtocolParser
         var lines = new List<string>();
         _buffer.Append(data);
 
-        // Simulator prompt "> " may arrive without newline; collect fragments
-        string content = _buffer.ToString();
-        int lastNewline = content.LastIndexOf('\n');
-
-        if (lastNewline >= 0)
+        while (_buffer.Length > 0)
         {
-            // Extract complete lines
-            string complete = content[..(lastNewline + 1)];
-            foreach (var line in complete.Split('\n', StringSplitOptions.None))
+            string content = _buffer.ToString();
+            int delimiter = content.IndexOfAny(['\r', '\n']);
+
+            if (delimiter < 0)
             {
-                string trimmed = line.TrimEnd('\r');
-                if (!string.IsNullOrEmpty(trimmed))
-                    lines.Add(trimmed);
+                if (content.EndsWith("> ", StringComparison.Ordinal))
+                {
+                    lines.Add("<PROMPT>");
+                    _buffer.Clear();
+                }
+                else if (content.Length > 1024)
+                {
+                    lines.Add(content);
+                    _buffer.Clear();
+                }
+                break;
             }
 
-            // Keep incomplete line
+            string line = content[..delimiter].Trim();
+            if (line == ">")
+            {
+                lines.Add("<PROMPT>");
+            }
+            else if (line.Length > 0)
+            {
+                lines.Add(line);
+            }
+
+            int next = delimiter + 1;
+            if (content[delimiter] == '\r' && next < content.Length && content[next] == '\n')
+                next++;
+
             _buffer.Clear();
-            if (lastNewline < content.Length - 1)
-                _buffer.Append(content[(lastNewline + 1)..]);
-        }
-        else if (content.EndsWith("> "))
-        {
-            // Simulator prompt: return as special marker line
-            lines.Add("<PROMPT>");
-            _buffer.Clear();
-        }
-        else if (content.Length > 1024)
-        {
-            // Prevent unbounded buffer; treat as line break
-            lines.Add(content);
-            _buffer.Clear();
+            if (next < content.Length)
+                _buffer.Append(content[next..]);
         }
 
         return lines;
@@ -110,6 +118,11 @@ public class ProtocolParser
         string result = _buffer.ToString();
         _buffer.Clear();
         return result;
+    }
+
+    public void DiscardBuffer()
+    {
+        _buffer.Clear();
     }
 }
 
@@ -142,94 +155,72 @@ public static class ResponseParser
     {
         family = "";
         protocol = 0;
-        // Expected: "id weigh_test protocol=1"
-        var parts = line.Split(' ');
-        if (parts.Length < 3 || parts[0] != "id")
+        Match match = Regex.Match(line,
+            @"^id ([A-Za-z0-9_-]+) protocol=(\d+)$",
+            RegexOptions.CultureInvariant);
+        if (!match.Success)
             return false;
-        family = parts[1];
-        if (parts[2].StartsWith("protocol=") && int.TryParse(parts[2][9..], out int p))
-        {
-            protocol = p;
-            return p == 1;
-        }
-        return false;
+        family = match.Groups[1].Value;
+        if (!int.TryParse(match.Groups[2].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out protocol))
+            return false;
+        return string.Equals(family, "weigh_test", StringComparison.Ordinal) && protocol == 1;
     }
 
     /// <summary>Parse weight output: "ch1 net=0 g tare=0 g stable center zero"</summary>
     public static bool TryParseWeight(string line, out WeightReading reading)
     {
         reading = default!;
-        if (line.Contains("last=", StringComparison.Ordinal) ||
-            line.Contains("avg=", StringComparison.Ordinal))
+        Match channelMatch = Regex.Match(line,
+            @"^ch([12])(?: (.*))?$",
+            RegexOptions.CultureInvariant);
+        if (!channelMatch.Success)
             return false;
+        int channel = int.Parse(channelMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+        string remainder = channelMatch.Groups[2].Value;
 
-        // ch1 net=0 g tare=0 g stable center zero overload
-        // ch1 net=X g pt=X g stable center zero overload
-        // ch1 not calibrated
-        // ch1 no data yet
-        // ch1 zero error, unload the platform
-        // ch1 adc error
-        // ch1 adc saturated
-        // ch1 calibration pending
-        // ch1 initial zero pending
-        // ch1 filter settling
-
-        var parts = line.Split(' ');
-        if (parts.Length < 1 || !parts[0].StartsWith("ch"))
-            return false;
-
-        if (!int.TryParse(parts[0][2..], out int channel))
-            return false;
-
-        // Check for error states
-        if (line.Contains("not calibrated") || line.Contains("no data yet") ||
-            line.Contains("zero error") || line.Contains("adc error") ||
-            line.Contains("adc saturated") || line.Contains("calibration pending") ||
-            line.Contains("initial zero pending") || line.Contains("filter settling") ||
-            line.Contains("storage error"))
+        string[] knownStatus =
+        [
+            "adc error",
+            "no data yet",
+            "not calibrated",
+            "adc saturated",
+            "zero error, unload the platform",
+            "initial zero pending",
+            "calibration pending",
+            "filter settling",
+            "storage error"
+        ];
+        if (Array.Exists(knownStatus, status =>
+                string.Equals(remainder, status, StringComparison.Ordinal)))
         {
             reading = new WeightReading
             {
                 Channel = channel,
-                ErrorMessage = string.Join(" ", parts[1..])
+                ErrorMessage = remainder
             };
             return true;
         }
 
-        // Parse weight line
-        int? net = null, tare = null;
-        string? tareType = null;
-        bool stable = false, centerZero = false, overload = false;
-
-        for (int i = 1; i < parts.Length; i++)
-        {
-            if (parts[i].StartsWith("net=") && int.TryParse(parts[i][4..].TrimEnd('g'), out int n))
-                net = n;
-            else if (parts[i].StartsWith("tare=") && int.TryParse(parts[i][5..].TrimEnd('g'), out int t))
-            {
-                tare = t;
-                tareType = "tare";
-            }
-            else if (parts[i].StartsWith("pt=") && int.TryParse(parts[i][3..].TrimEnd('g'), out int pt))
-            {
-                tare = pt;
-                tareType = "pt";
-            }
-            else if (parts[i] == "stable") stable = true;
-            else if (parts[i] == "center") centerZero = true;
-            else if (parts[i] == "zero") { }  // already handled
-            else if (parts[i] == "overload") overload = true;
-        }
-
+        Match weight = Regex.Match(remainder,
+            @"^net=(-?\d+) g (tare|pt)=(-?\d+) g (stable|moving)( overload)?( center zero)?$",
+            RegexOptions.CultureInvariant);
+        if (!weight.Success)
+            return false;
+        if (!int.TryParse(weight.Groups[1].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out int net) ||
+            !int.TryParse(weight.Groups[3].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out int tare))
+            return false;
         reading = new WeightReading
         {
             Channel = channel,
             NetGrams = net,
             TareGrams = tare,
-            TareType = tareType,
-            Stable = stable,
-            CenterZero = centerZero,
-            Overload = overload
+            TareType = weight.Groups[2].Value,
+            Stable = weight.Groups[4].Value == "stable",
+            Overload = weight.Groups[5].Success,
+            CenterZero = weight.Groups[6].Success
         };
         return true;
     }
@@ -238,46 +229,67 @@ public static class ResponseParser
     public static bool TryParseRawCounts(string line, out RawCountsReading reading)
     {
         reading = default!;
-        // ch1 last=0 avg=0
-        // ch1 no data yet
-        // ch1 adc error
-        // etc (same error cases as weight)
-
-        var parts = line.Split(' ');
-        if (parts.Length < 1 || !parts[0].StartsWith("ch"))
+        Match channelMatch = Regex.Match(line,
+            @"^ch([12])(?: (.*))?$",
+            RegexOptions.CultureInvariant);
+        if (!channelMatch.Success)
             return false;
+        int channel = int.Parse(channelMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+        string remainder = channelMatch.Groups[2].Value;
 
-        if (!int.TryParse(parts[0][2..], out int channel))
-            return false;
-
-        // Check for error states
-        if (line.Contains("not calibrated") || line.Contains("no data yet") ||
-            line.Contains("adc error") || line.Contains("storage error"))
+        string[] knownStatus =
+        [
+            "adc error",
+            "no data yet",
+            "not calibrated",
+            "adc saturated",
+            "storage error"
+        ];
+        if (Array.Exists(knownStatus, status =>
+                string.Equals(remainder, status, StringComparison.Ordinal)))
         {
             reading = new RawCountsReading
             {
                 Channel = channel,
-                ErrorMessage = string.Join(" ", parts[1..])
+                ErrorMessage = remainder
             };
             return true;
         }
 
-        int? last = null, avg = null;
-
-        for (int i = 1; i < parts.Length; i++)
-        {
-            if (parts[i].StartsWith("last=") && long.TryParse(parts[i][5..], out long l))
-                last = (int)l;
-            else if (parts[i].StartsWith("avg=") && long.TryParse(parts[i][4..], out long a))
-                avg = (int)a;
-        }
-
+        Match counts = Regex.Match(remainder,
+            @"^last=(-?\d+) avg=(-?\d+)$",
+            RegexOptions.CultureInvariant);
+        if (!counts.Success)
+            return false;
+        if (!long.TryParse(counts.Groups[1].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out long last) ||
+            !long.TryParse(counts.Groups[2].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out long average))
+            return false;
+        if (last < int.MinValue || last > int.MaxValue ||
+            average < int.MinValue || average > int.MaxValue)
+            return false;
         reading = new RawCountsReading
         {
             Channel = channel,
-            LastRaw = last,
-            AverageRaw = avg
+            LastRaw = (int)last,
+            AverageRaw = (int)average
         };
         return true;
+    }
+
+    public static bool TryParseRawStream(string line, out ulong sequence, out int counts)
+    {
+        sequence = 0;
+        counts = 0;
+        Match match = Regex.Match(line,
+            @"^(\d+),(-?\d+)$",
+            RegexOptions.CultureInvariant);
+        if (!match.Success)
+            return false;
+        return ulong.TryParse(match.Groups[1].Value, NumberStyles.Integer,
+                   CultureInfo.InvariantCulture, out sequence) &&
+               int.TryParse(match.Groups[2].Value, NumberStyles.Integer,
+                   CultureInfo.InvariantCulture, out counts);
     }
 }

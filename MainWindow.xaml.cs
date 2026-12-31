@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Ports;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using WeighDesktop.Services;
 
 namespace WeighDesktop;
@@ -26,10 +28,19 @@ public partial class MainWindow : Window
     private string _connectedTarget = "";
     private string _calibrationStreamMode = "off";
     private CalibrationWindow? _calibrationWindow;
+    private ulong? _lastRawSequence;
+    private ulong _lostRawSamples;
+    private readonly DispatcherTimer _weightStaleTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(250)
+    };
+    private DateTimeOffset? _lastWeightUpdateUtc;
+    private bool _isClosingAfterDisconnect;
 
     public MainWindow()
     {
         InitializeComponent();
+        _weightStaleTimer.Tick += WeightStaleTimer_Tick;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
     }
@@ -72,6 +83,8 @@ public partial class MainWindow : Window
     {
         try
         {
+            _weightStaleTimer.Start();
+
             // Initialize device manager
             var simulatorPath = "/mnt/d/Work/STM32/weigh_test1"; // WSL path
             _deviceManager = new DeviceManager(simulatorPath);
@@ -81,6 +94,7 @@ public partial class MainWindow : Window
             _commandManager = new CommandManager(_deviceManager);
             _commandManager.WeightReceived += CommandManager_WeightReceived;
             _commandManager.RawCountsReceived += CommandManager_RawCountsReceived;
+            _commandManager.RawStreamReceived += CommandManager_RawStreamReceived;
             _commandManager.OutputReceived += CommandManager_OutputReceived;
 
             LogToConsole("Application started. Connecting automatically...", "info");
@@ -98,11 +112,61 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        DisconnectButton_Click(this, null!);
+        _weightStaleTimer.Stop();
+
+        if (_isClosingAfterDisconnect)
+            return;
+
+        if (_deviceManager?.CurrentConnection != null)
+        {
+            e.Cancel = true;
+            _isClosingAfterDisconnect = true;
+            Dispatcher.InvokeAsync(async () =>
+            {
+                await DisconnectAsyncCore();
+                _deviceManager?.Dispose();
+                _simulatorLoadCts?.Dispose();
+                _simulatorLoadCts = null;
+                _connectionCts?.Dispose();
+                _connectionCts = null;
+                Close();
+            });
+            return;
+        }
+
         _simulatorLoadCts?.Cancel();
         _simulatorLoadCts?.Dispose();
         _deviceManager?.Dispose();
         _connectionCts?.Dispose();
+    }
+
+    private void WeightStaleTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_lastWeightUpdateUtc.HasValue &&
+            DateTimeOffset.UtcNow - _lastWeightUpdateUtc.Value >= TimeSpan.FromSeconds(1))
+        {
+            ClearLiveWeightDisplay(clearFault: false);
+            _lastWeightUpdateUtc = null;
+        }
+    }
+
+    private void ClearLiveWeightDisplay(bool clearFault)
+    {
+        _lastWeightUpdateUtc = null;
+        WeightLabel.Text = "------";
+        RawCountsLabel.Text = "------------";
+        WeightLabel.Visibility = Visibility.Visible;
+        RawCountsLabel.Visibility = Visibility.Visible;
+        TareLabel.Text = "---";
+        PresetTareLabel.Text = "---";
+        StableLabel.Foreground = System.Windows.Media.Brushes.Gray;
+        CenterZeroLabel.Foreground = System.Windows.Media.Brushes.Gray;
+        OverloadLabel.Foreground = System.Windows.Media.Brushes.Gray;
+        if (clearFault)
+        {
+            FaultLabel.Text = "";
+            FaultLabel.Foreground = System.Windows.Media.Brushes.Gray;
+        }
     }
 
     private async void ConnectButton_Click(object sender, RoutedEventArgs e)
@@ -128,6 +192,7 @@ public partial class MainWindow : Window
 
             if (_deviceManager.IsConnected)
             {
+                _commandManager!.DiscardProtocolBuffer();
                 _isSimulator = _deviceManager.CurrentConnection is SimulatorDeviceConnection;
                 var target = _isSimulator ? "SIM" : _deviceManager.ConnectedTarget;
                 _connectedTarget = target;
@@ -165,12 +230,42 @@ public partial class MainWindow : Window
         }
     }
 
-    private void DisconnectButton_Click(object sender, RoutedEventArgs e)
+    private async void DisconnectButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_deviceManager?.IsConnected == true)
+        await DisconnectAsyncCore();
+    }
+
+    private async Task DisconnectAsyncCore()
+    {
+        if (_deviceManager?.CurrentConnection != null)
         {
             _connectionCts?.Cancel();
-            _deviceManager.CurrentConnection?.Dispose();
+
+            try
+            {
+                await _deviceManager.DisconnectAsync(CancellationToken.None);
+            }
+            catch (OperationCanceledException ex)
+            {
+                LogToConsole($"Disconnect canceled: {ex.Message}", "warn");
+            }
+            catch (IOException ex)
+            {
+                LogToConsole($"Disconnect I/O error: {ex.Message}", "error");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                LogToConsole($"Disconnect access error: {ex.Message}", "error");
+            }
+            catch (TimeoutException ex)
+            {
+                LogToConsole($"Disconnect timeout: {ex.Message}", "error");
+            }
+            catch (InvalidOperationException ex)
+            {
+                LogToConsole($"Disconnect error: {ex.Message}", "error");
+            }
+
             StatusLabel.Text = "Disconnected";
             _connectedTarget = "";
             LogToConsole("Disconnected", "info");
@@ -179,15 +274,8 @@ public partial class MainWindow : Window
             _simulatorLoadCts?.Dispose();
             _simulatorLoadCts = null;
             SimulatorWeightPanel.Visibility = Visibility.Collapsed;
-            
-            // Clear weight display
-            WeightLabel.Text = "------";
-            RawCountsLabel.Text = "------------";
-            WeightLabel.Visibility = Visibility.Visible;
-            RawCountsLabel.Visibility = Visibility.Visible;
-            TareLabel.Text = "---";
-            PresetTareLabel.Text = "---";
-            StableLabel.Foreground = System.Windows.Media.Brushes.Gray;
+
+            ClearLiveWeightDisplay(clearFault: true);
         }
     }
 
@@ -196,6 +284,8 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             StatusLabel.Text = e.NewState == ConnectionState.Connected ? "Connected ✓" : "Disconnected";
+            if (e.NewState != ConnectionState.Connected)
+                ClearLiveWeightDisplay(clearFault: true);
         });
     }
 
@@ -211,13 +301,18 @@ public partial class MainWindow : Window
         {
             if (reading.ErrorMessage != null)
             {
+                _lastWeightUpdateUtc = null;
+                ClearLiveWeightDisplay(clearFault: false);
                 FaultLabel.Text = reading.ErrorMessage;
                 FaultLabel.Foreground = System.Windows.Media.Brushes.Red;
                 return;
             }
 
             if (reading.NetGrams.HasValue)
+            {
                 WeightLabel.Text = $"{reading.NetGrams.Value} g";
+                _lastWeightUpdateUtc = DateTimeOffset.UtcNow;
+            }
             
             if (reading.TareGrams.HasValue)
                 TareLabel.Text = $"{reading.TareGrams.Value} g";
@@ -334,12 +429,33 @@ public partial class MainWindow : Window
 
         Dispatcher.Invoke(() =>
         {
+            if (!string.IsNullOrWhiteSpace(reading.ErrorMessage))
+            {
+                _lastWeightUpdateUtc = null;
+                ClearLiveWeightDisplay(clearFault: false);
+                FaultLabel.Text = reading.ErrorMessage;
+                FaultLabel.Foreground = System.Windows.Media.Brushes.Red;
+                return;
+            }
+
             string last = reading.LastRaw?.ToString() ?? "---";
             string average = reading.AverageRaw?.ToString() ?? "---";
             RawCountsLabel.Text = $"L {last}  A {average}";
+            FaultLabel.Text = "";
+        });
+    }
 
-            if (!string.IsNullOrWhiteSpace(reading.ErrorMessage))
-                FaultLabel.Text = reading.ErrorMessage;
+    private void CommandManager_RawStreamReceived(object? sender, RawStreamReading reading)
+    {
+        if (_streamMode != "raw")
+            return;
+
+        Dispatcher.Invoke(() =>
+        {
+            if (_lastRawSequence.HasValue && reading.Sequence > _lastRawSequence.Value + 1)
+                _lostRawSamples += reading.Sequence - _lastRawSequence.Value - 1;
+            _lastRawSequence = reading.Sequence;
+            RawCountsLabel.Text = $"S {reading.Sequence}  C {reading.Counts}  Lost {_lostRawSamples}";
         });
     }
 
@@ -476,10 +592,7 @@ public partial class MainWindow : Window
         {
             Channel1.IsChecked = channel == 1;
             Channel2.IsChecked = channel == 2;
-            WeightLabel.Text = "------";
-            RawCountsLabel.Text = "------------";
-            TareLabel.Text = "---";
-            PresetTareLabel.Text = "---";
+            ClearLiveWeightDisplay(clearFault: true);
 
             if (!string.IsNullOrEmpty(_connectedTarget))
                 StatusLabel.Text = $"Connected ✓  {_connectedTarget}  CH{channel}";
@@ -520,10 +633,12 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
-            WeightLabel.Visibility = Visibility.Visible;
-            RawCountsLabel.Visibility = Visibility.Visible;
-            WeightLabel.Text = "------";
-            RawCountsLabel.Text = "------------";
+            ClearLiveWeightDisplay(clearFault: false);
+            if (mode == "raw")
+            {
+                _lastRawSequence = null;
+                _lostRawSamples = 0;
+            }
         });
     }
 
@@ -533,7 +648,7 @@ public partial class MainWindow : Window
             return;
 
         string mode = StreamWeight.IsChecked == true ? "w"
-                    : StreamRaw.IsChecked == true ? "b"
+                    : StreamRaw.IsChecked == true ? "raw"
                     : StreamBoth.IsChecked == true ? "both"
                     : "off";
         _streamMode = mode;
@@ -562,8 +677,13 @@ public partial class MainWindow : Window
 
         try
         {
-            await _commandManager!.SendCommandAsync("z", CancellationToken.None);
-            LogToConsole("Operating zero set", "success");
+            var result = await _commandManager!.SendCommandAsync("z", CancellationToken.None);
+            if (result.Success)
+                LogToConsole("Operating zero set", "success");
+            else if (result.IsUnknown)
+                LogToConsole("Operating zero result unknown", "warn");
+            else
+                LogToConsole($"Operating zero rejected: {result.Response}", "error");
         }
         catch (Exception ex)
         {
@@ -581,8 +701,13 @@ public partial class MainWindow : Window
 
         try
         {
-            await _commandManager!.SendCommandAsync("t", CancellationToken.None);
-            LogToConsole("Tare command sent", "success");
+            var result = await _commandManager!.SendCommandAsync("t", CancellationToken.None);
+            if (result.Success)
+                LogToConsole("Tare set", "success");
+            else if (result.IsUnknown)
+                LogToConsole("Tare result unknown", "warn");
+            else
+                LogToConsole($"Tare rejected: {result.Response}", "error");
         }
         catch (Exception ex)
         {
@@ -683,7 +808,7 @@ public partial class MainWindow : Window
         {
             string mode = _calibrationStreamMode;
             StreamWeight.IsChecked = mode == "w";
-            StreamRaw.IsChecked = mode == "b";
+            StreamRaw.IsChecked = mode == "raw";
             StreamBoth.IsChecked = mode == "both";
             StreamOff.IsChecked = mode == "off";
             _streamMode = mode;

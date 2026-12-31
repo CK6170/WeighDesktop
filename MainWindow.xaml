@@ -211,7 +211,7 @@
                         
                         <RadioButton x:Name="StreamWeight" Content="Weight (w)"
                                      Foreground="#fff" Margin="0,0,0,6" Checked="StreamMode_Changed" Padding="6" FontSize="11" />
-                        <RadioButton x:Name="StreamRaw" Content="Raw (b)" 
+                        <RadioButton x:Name="StreamRaw" Content="Raw (raw)"
                                      Foreground="#fff" Margin="0,0,0,6" Checked="StreamMode_Changed" Padding="6" FontSize="11" />
                         <RadioButton x:Name="StreamBoth" Content="Both" 
                                      Foreground="#fff" Margin="0,0,0,6" Checked="StreamMode_Changed" Padding="6" FontSize="11" />

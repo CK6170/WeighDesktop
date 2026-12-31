@@ -15,7 +15,7 @@ public partial class AboutWindow : Window
     private static string GetVersion()
     {
         var version = Assembly.GetExecutingAssembly().GetName().Version;
-        return version == null ? "1.0.1" : $"{version.Major}.{version.Minor}.{version.Build}";
+        return version == null ? "1.0.2" : $"{version.Major}.{version.Minor}.{version.Build}";
     }
 
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +22,7 @@ public class SimulatorDeviceConnection : IDeviceConnection
     private readonly ProtocolParser _parser = new();
     private readonly SemaphoreSlim _commandLock = new(1);
     private bool _disposed = false;
+    private bool _disconnecting;
 
     public event EventHandler<DataReceivedEventArgs>? DataReceived;
     public event EventHandler<ConnectionStateChangedEventArgs>? StateChanged;
@@ -39,6 +41,7 @@ public class SimulatorDeviceConnection : IDeviceConnection
     {
         try
         {
+            _disconnecting = false;
             SetState(ConnectionState.Connecting);
 
             // Ensure working directory has sim_flash.bin from simulator source
@@ -71,6 +74,8 @@ public class SimulatorDeviceConnection : IDeviceConnection
             _process = Process.Start(psi);
             if (_process == null)
                 throw new InvalidOperationException("Failed to start simulator process");
+
+            _parser.DiscardBuffer();
 
             System.Diagnostics.Debug.WriteLine($"[Simulator] Process started with PID {_process.Id}");
             DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = $"[INFO] Simulator process started (PID: {_process.Id})\n" });
@@ -107,6 +112,24 @@ public class SimulatorDeviceConnection : IDeviceConnection
 
     public async Task DisconnectAsync(CancellationToken ct)
     {
+        _disconnecting = true;
+
+        if (_process != null)
+        {
+            try
+            {
+                _process.StandardInput.WriteLine("exit");
+                _process.StandardInput.Flush();
+            }
+            catch (IOException) { }
+            catch (InvalidOperationException) { }
+
+            if (!_process.WaitForExit(2000))
+            {
+                _process.Kill(entireProcessTree: true);
+            }
+        }
+
         _readCts?.Cancel();
         if (_readTask != null)
         {
@@ -117,24 +140,8 @@ public class SimulatorDeviceConnection : IDeviceConnection
             catch (OperationCanceledException) { }
         }
 
-        if (_process != null)
-        {
-            try
-            {
-                _process.StandardInput.WriteLine("exit");
-                _process.StandardInput.Flush();
-            }
-            catch { }
-
-            if (!_process.WaitForExit(2000))
-            {
-                _process.Kill();
-            }
-
-            _process.Dispose();
-            _process = null;
-        }
-
+        _process?.Dispose();
+        _process = null;
         SetState(ConnectionState.Disconnected);
     }
 
@@ -162,31 +169,71 @@ public class SimulatorDeviceConnection : IDeviceConnection
     {
         try
         {
-            while (!ct.IsCancellationRequested && _process?.HasExited == false)
+            Process? process = _process;
+            if (process == null)
+                return;
+
+            while (!ct.IsCancellationRequested && !process.HasExited)
             {
                 try
                 {
-                    string? line = await _process.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false);
+                    string? line = await process.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false);
                     if (line != null)
                     {
                         string data = line + "\n";
                         DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = data });
                     }
+                    else
+                    {
+                        break;
+                    }
                 }
-                catch (System.IO.EndOfStreamException)
+                catch (EndOfStreamException)
                 {
-                    // Process stdout closed
                     break;
                 }
-
-                await Task.Delay(10, ct);
             }
+
+            if (!ct.IsCancellationRequested && !_disconnecting)
+                await ReportUnexpectedExitAsync(process).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex)
+        catch (IOException ex)
         {
             System.Diagnostics.Debug.WriteLine($"[Simulator] Read loop error: {ex.Message}");
             SetState(ConnectionState.Error, ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Simulator] Read loop error: {ex.Message}");
+            SetState(ConnectionState.Error, ex.Message);
+        }
+    }
+
+    private async Task ReportUnexpectedExitAsync(Process process)
+    {
+        if (!process.HasExited)
+        {
+            try
+            {
+                process.WaitForExit(1000);
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
+        }
+
+        if (process.HasExited)
+        {
+            string stderr = await process.StandardError.ReadToEndAsync().ConfigureAwait(false);
+            int exitCode = process.ExitCode;
+            string message = $"Simulator process exited with code {exitCode}";
+            if (!string.IsNullOrWhiteSpace(stderr))
+                message += $": {stderr.Trim()}";
+
+            DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = $"[ERROR] {message}\n" });
+            SetState(ConnectionState.Error, message);
         }
     }
 

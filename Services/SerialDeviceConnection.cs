@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Ports;
 using System.Text;
 using System.Threading;
@@ -18,6 +19,7 @@ public class SerialDeviceConnection : IDeviceConnection
     private readonly ProtocolParser _parser = new();
     private readonly SemaphoreSlim _commandLock = new(1);
     private bool _disposed = false;
+    private readonly object _portLock = new();
 
     public event EventHandler<DataReceivedEventArgs>? DataReceived;
     public event EventHandler<ConnectionStateChangedEventArgs>? StateChanged;
@@ -41,10 +43,13 @@ public class SerialDeviceConnection : IDeviceConnection
             {
                 Handshake = Handshake.None,
                 ReadTimeout = 500,
-                WriteTimeout = 500
+                WriteTimeout = 500,
+                DtrEnable = false,
+                RtsEnable = false
             };
 
             _port.Open();
+            _parser.DiscardBuffer();
 
             // Start background read task
             _readCts = new CancellationTokenSource();
@@ -67,6 +72,9 @@ public class SerialDeviceConnection : IDeviceConnection
     public async Task DisconnectAsync(CancellationToken ct)
     {
         _readCts?.Cancel();
+
+        await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+
         if (_readTask != null)
         {
             try
@@ -75,10 +83,6 @@ public class SerialDeviceConnection : IDeviceConnection
             }
             catch (OperationCanceledException) { }
         }
-
-        _port?.Close();
-        _port?.Dispose();
-        _port = null;
 
         SetState(ConnectionState.Disconnected);
     }
@@ -91,9 +95,9 @@ public class SerialDeviceConnection : IDeviceConnection
         await _commandLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _port.WriteLine(command);
-            // Give device time to process
-            await Task.Delay(10, ct).ConfigureAwait(false);
+            byte[] data = Encoding.UTF8.GetBytes(command + "\n");
+            await _port.BaseStream.WriteAsync(data.AsMemory(), ct).ConfigureAwait(false);
+            await _port.BaseStream.FlushAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -103,34 +107,75 @@ public class SerialDeviceConnection : IDeviceConnection
 
     private async Task ReadLoopAsync(CancellationToken ct)
     {
+        var decoder = Encoding.UTF8.GetDecoder();
+        var buffer = new byte[4096];
+        var charBuffer = new char[4096];
+
         try
         {
-            while (!ct.IsCancellationRequested && _port?.IsOpen == true)
+            SerialPort? port = _port;
+            if (port == null)
+                return;
+
+            while (!ct.IsCancellationRequested && port.IsOpen)
             {
-                try
+                int read = await port.BaseStream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+                if (read == 0)
                 {
-                    // Non-blocking read with timeout
-                    if (_port.BytesToRead > 0)
-                    {
-                        string data = _port.ReadExisting();
-                        if (!string.IsNullOrEmpty(data))
-                        {
-                            DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = data });
-                        }
-                    }
-                }
-                catch (TimeoutException)
-                {
-                    // Expected; keep reading
+                    await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+                    SetState(ConnectionState.Error, $"Serial adapter {_portName} closed unexpectedly");
+                    return;
                 }
 
-                await Task.Delay(10, ct).ConfigureAwait(false);
+                int charCount = decoder.GetChars(buffer, 0, read, charBuffer, 0, false);
+                if (charCount > 0)
+                {
+                    string data = new(charBuffer, 0, charCount);
+                    DataReceived?.Invoke(this, new DataReceivedEventArgs { Data = data });
+                }
             }
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex)
+        catch (IOException ex)
         {
-            SetState(ConnectionState.Error, ex.Message);
+            await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+            SetState(ConnectionState.Error, $"Serial adapter {_portName} disconnected: {ex.Message}");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+            SetState(ConnectionState.Error, $"Serial port {_portName} is not accessible: {ex.Message}");
+        }
+        catch (TimeoutException ex)
+        {
+            await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+            SetState(ConnectionState.Error, $"Serial read timeout on {_portName}: {ex.Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            await Task.Run(() => ClosePort(), CancellationToken.None).ConfigureAwait(false);
+            SetState(ConnectionState.Error, $"Serial port {_portName} is not in a valid state: {ex.Message}");
+        }
+    }
+
+    private void ClosePort()
+    {
+        lock (_portLock)
+        {
+            SerialPort? port = _port;
+            _port = null;
+            if (port == null)
+                return;
+
+            try
+            {
+                if (port.IsOpen)
+                    port.Close();
+            }
+            finally
+            {
+                port.Dispose();
+            }
         }
     }
 
@@ -153,20 +198,10 @@ public class SerialDeviceConnection : IDeviceConnection
         {
             _readCts?.Cancel();
         }
-        catch { }
+        catch (ObjectDisposedException) { }
 
-        try
-        {
-            _readCts?.Dispose();
-        }
-        catch { }
-
-        try
-        {
-            _port?.Dispose();
-        }
-        catch { }
-
+        ClosePort();
+        _readCts?.Dispose();
         _disposed = true;
     }
 }
